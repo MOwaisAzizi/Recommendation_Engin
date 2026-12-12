@@ -1,4 +1,3 @@
-
 import pandas as pd
 import json
 from pathlib import Path
@@ -8,7 +7,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 INPUT_PATH = PROJECT_ROOT / "data/raw/restaurants.csv"
 ORDERS_PATH = PROJECT_ROOT / "data/raw/orders.csv"
 ORDER_ITEMS_PATH = PROJECT_ROOT / "data/raw/order_items.csv"
-DISHES_PATH = PROJECT_ROOT / "data/processed/dishes_cleaned.csv"
+DISHES_PATH = PROJECT_ROOT / "data/processed/dishes_features.csv"
 
 OUTPUT_DIR = PROJECT_ROOT / "data/processed"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -17,10 +16,6 @@ restaurants = pd.read_csv(INPUT_PATH)
 orders = pd.read_csv(ORDERS_PATH)
 order_items = pd.read_csv(ORDER_ITEMS_PATH)
 dishes = pd.read_csv(DISHES_PATH)
-
-# --------------------------------------------------
-# 3. Parse JSON list columns
-# --------------------------------------------------
 
 list_columns = [
     "typeV2",

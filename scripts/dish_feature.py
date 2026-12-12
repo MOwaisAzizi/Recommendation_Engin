@@ -4,11 +4,16 @@ import json
 from pathlib import Path
 
 # File paths
-INPUT_PATH = Path("data/raw/dishes.csv")
-OUTPUT_PATH = Path("data/processed/dishes_cleaned.csv")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+INPUT_PATH = PROJECT_ROOT / "data/raw/dishes.csv"
+ORDERS_PATH = PROJECT_ROOT / "data/raw/orders.csv"
+ORDER_ITEMS_PATH = PROJECT_ROOT / "data/raw/order_items.csv"
+OUTPUT_PATH = PROJECT_ROOT / "data/processed/dishes_features.csv"
 
 # Load original dataset
 dishes = pd.read_csv(INPUT_PATH)
+orders = pd.read_csv(ORDERS_PATH)
+order_items = pd.read_csv(ORDER_ITEMS_PATH)
 
 original_count = len(dishes)
 
@@ -47,6 +52,37 @@ dishes["price_range"] = (
 
 dishes["price_options_count"] = dishes["price_options"].apply(len)
 
+# Dish popularity is the number of completed orders that included the dish.
+# Multiple entries for the same dish in one order count only once, matching
+# the restaurant-popularity definition in restaurant_feature.py.
+order_id_column = "order_id" if "order_id" in orders.columns else "_id"
+completed_order_ids = set(
+    orders.loc[
+        orders["status"].astype(str).str.lower().eq("completed"),
+        order_id_column,
+    ].dropna()
+)
+
+dish_popularity = (
+    order_items.loc[
+        order_items["order_id"].isin(completed_order_ids),
+        ["order_id", "dish_id"],
+    ]
+    .dropna(subset=["dish_id"])
+    .drop_duplicates()
+    .groupby("dish_id")
+    .size()
+    .rename("popularity")
+)
+
+dishes = dishes.merge(
+    dish_popularity,
+    left_on="dish_id",
+    right_index=True,
+    how="left",
+)
+dishes["popularity"] = dishes["popularity"].fillna(0).astype(int)
+
 # Save processed dataset
 OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
 
@@ -59,5 +95,8 @@ print("----------------------------------")
 print(f"Original dishes: {original_count}")
 print(f"Remaining dishes: {len(dishes)}")
 print(f"Removed dishes: {original_count - len(dishes)}")
+print(f"Completed orders: {len(completed_order_ids)}")
+print("Dish popularity:")
+print(dishes["popularity"].describe())
 print(f"Saved to: {OUTPUT_PATH}")
 print("----------------------------------")
