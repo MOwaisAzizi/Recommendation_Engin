@@ -85,8 +85,7 @@ def make_examples(
         rows.append((user_id, restaurant_id, 1.0))
         candidates = [
             candidate
-            for candidate in restaurant_list
-            if (user_id, candidate) not in all_known_pairs
+            for candidate in restaurant_list if (user_id, candidate) not in all_known_pairs
         ]
         if not candidates:
             continue
