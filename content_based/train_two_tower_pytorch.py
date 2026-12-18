@@ -1,0 +1,374 @@
+
+"""Train and evaluate the two-tower recommender, then save its reusable artifacts."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+
+from content_based.two_tower_helper import (
+    DEFAULT_MODEL_CONFIG,
+    TwoTowerModel,
+    export_top_five,
+    fit_preprocessor,
+    get_embeddings,
+)
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CONTENT_DIR = Path(__file__).resolve().parent
+
+USER_FEATURES_PATH = CONTENT_DIR / "data" / "user_Feature-data.csv"
+RESTAURANT_FEATURES_PATH = CONTENT_DIR / "data" / "restaunt_feature_data.csv"
+INTERACTIONS_PATH = (
+    PROJECT_ROOT / "data" / "processed" / "user_restaurant_interactions.csv"
+)
+
+ARTIFACT_DIR = CONTENT_DIR / "artifacts"
+MODEL_PATH = ARTIFACT_DIR / "two_tower_model.pt"
+PREPROCESSING_PATH = ARTIFACT_DIR / "two_tower_preprocessing.json"
+OUTPUT_PATH = CONTENT_DIR / "data" / "two_tower_top5.csv"
+
+SEED = 42
+EPOCHS = 80
+BATCH_SIZE = 128
+NEGATIVES_PER_POSITIVE = 3
+LEARNING_RATE = 0.01
+L2_PENALTY = 1e-4
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def load_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    users = pd.read_csv(USER_FEATURES_PATH)
+    restaurants = pd.read_csv(RESTAURANT_FEATURES_PATH)
+    interactions = pd.read_csv(INTERACTIONS_PATH)
+
+    interactions["last_order_at"] = pd.to_datetime(
+        interactions["last_order_at"],
+        utc=True,
+        errors="coerce",
+    )
+
+    interactions = interactions.dropna(subset=["last_order_at"])
+
+    interactions = interactions[
+        interactions.user_id.isin(users.user_id)
+        & interactions.restaurant_id.isin(restaurants.restaurant_id)
+    ].copy()
+
+    return users, restaurants, interactions
+
+
+def chronological_split(
+    interactions: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+
+    split_time = interactions["last_order_at"].quantile(0.80)
+
+    train = interactions[
+        interactions.last_order_at < split_time
+    ].copy()
+
+    test = interactions[
+        interactions.last_order_at >= split_time
+    ].copy()
+
+    return train, test
+
+
+def make_examples(
+    positives: pd.DataFrame,
+    restaurant_ids: np.ndarray,
+    known_pairs: set[tuple[str, str]],
+    rng: np.random.Generator,
+) -> pd.DataFrame:
+
+    rows = []
+
+    for user_id, restaurant_id in positives[
+        ["user_id", "restaurant_id"]
+    ].itertuples(index=False):
+
+        rows.append((user_id, restaurant_id, 1.0))
+
+        candidates = [
+            candidate
+            for candidate in restaurant_ids
+            if (user_id, candidate) not in known_pairs
+        ]
+
+        if candidates:
+            negative_ids = rng.choice(
+                candidates,
+                size=min(NEGATIVES_PER_POSITIVE, len(candidates)),
+                replace=False,
+            )
+
+            for negative_id in negative_ids:
+                rows.append((user_id, negative_id, 0.0))
+
+    return pd.DataFrame(
+        rows,
+        columns=["user_id", "restaurant_id", "label"],
+    )
+
+
+def train_model(
+    model: TwoTowerModel,
+    users: np.ndarray,
+    restaurants: np.ndarray,
+    example_users: np.ndarray,
+    example_restaurants: np.ndarray,
+    labels: np.ndarray,
+) -> None:
+
+    dataset = TensorDataset(
+        torch.tensor(example_users),
+        torch.tensor(example_restaurants),
+        torch.tensor(labels),
+    )
+
+    loader = DataLoader(
+        dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+    )
+
+    optimizer = torch.optim.SGD(
+        model.parameters(),
+        lr=LEARNING_RATE,
+    )
+
+    loss_function = nn.BCEWithLogitsLoss()
+
+    user_tensor = torch.tensor(users, device=DEVICE)
+    restaurant_tensor = torch.tensor(restaurants, device=DEVICE)
+
+    scale = np.sqrt(DEFAULT_MODEL_CONFIG["embedding_size"])
+
+    for epoch in range(EPOCHS):
+        model.train()
+        losses = []
+
+        for user_i, restaurant_i, labels_i in loader:
+
+            user_embedding, restaurant_embedding = model(
+                user_tensor[user_i.to(DEVICE)],
+                restaurant_tensor[restaurant_i.to(DEVICE)],
+            )
+
+            l2 = 0.5 * L2_PENALTY * sum(
+                layer.weight.square().sum()
+                for tower in (
+                    model.user_tower,
+                    model.restaurant_tower,
+                )
+                for layer in (tower[0], tower[2])
+            )
+
+            logits = (
+                (user_embedding * restaurant_embedding).sum(dim=1)
+                / scale
+            )
+
+            loss = loss_function(
+                logits,
+                labels_i.to(DEVICE),
+            ) + l2
+
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+            losses.append(loss.item())
+
+        if (epoch + 1) % 10 == 0 or epoch == 0:
+            print(
+                f"Epoch {epoch + 1:>3}/{EPOCHS}: "
+                f"loss={np.mean(losses):.4f}"
+            )
+
+
+def evaluate_recall_at_five(
+    model: TwoTowerModel,
+    users: pd.DataFrame,
+    restaurants: pd.DataFrame,
+    user_matrix: np.ndarray,
+    restaurant_matrix: np.ndarray,
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+) -> float:
+
+    user_embeddings, restaurant_embeddings = get_embeddings(
+        model,
+        user_matrix,
+        restaurant_matrix,
+        DEVICE,
+    )
+
+    user_index = {
+        value: i
+        for i, value in enumerate(users.user_id)
+    }
+
+    restaurant_index = {
+        value: i
+        for i, value in enumerate(restaurants.restaurant_id)
+    }
+
+    seen = (
+        train.groupby("user_id")
+        .restaurant_id.agg(set)
+        .to_dict()
+    )
+
+    relevant = (
+        test.groupby("user_id")
+        .restaurant_id.agg(set)
+        .to_dict()
+    )
+
+    hits = 0
+    total = 0
+
+    for user_id, expected in relevant.items():
+
+        scores = (
+            user_embeddings[user_index[user_id]]
+            @ restaurant_embeddings.T
+        )
+
+        for restaurant_id in seen.get(user_id, set()):
+            scores[restaurant_index[restaurant_id]] = -np.inf
+
+        top_five = set(
+            restaurants.iloc[
+                np.argsort(scores)[-5:]
+            ].restaurant_id
+        )
+
+        hits += len(top_five & expected)
+        total += len(expected)
+
+    return hits / total if total else 0.0
+
+
+def main() -> None:
+    np.random.seed(SEED)
+    torch.manual_seed(SEED)
+
+    users, restaurants, interactions = load_data()
+
+    train, test = chronological_split(interactions)
+
+    user_matrix, user_params = fit_preprocessor(
+        users,
+        "user_id",
+    )
+
+    restaurant_matrix, restaurant_params = fit_preprocessor(
+        restaurants,
+        "restaurant_id",
+    )
+
+    known_pairs = set(
+        interactions[
+            ["user_id", "restaurant_id"]
+        ].itertuples(index=False, name=None)
+    )
+
+    examples = make_examples(
+        train,
+        restaurants.restaurant_id.to_numpy(),
+        known_pairs,
+        np.random.default_rng(SEED),
+    )
+
+    user_index = {
+        value: i
+        for i, value in enumerate(users.user_id)
+    }
+
+    restaurant_index = {
+        value: i
+        for i, value in enumerate(restaurants.restaurant_id)
+    }
+
+    model = TwoTowerModel(
+        user_matrix.shape[1],
+        restaurant_matrix.shape[1],
+        **DEFAULT_MODEL_CONFIG,
+    ).to(DEVICE)
+
+    train_model(
+        model,
+        user_matrix,
+        restaurant_matrix,
+        np.array([
+            user_index[value]
+            for value in examples.user_id
+        ]),
+        np.array([
+            restaurant_index[value]
+            for value in examples.restaurant_id
+        ]),
+        examples.label.to_numpy(dtype=np.float32),
+    )
+
+    ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+
+    torch.save(
+        model.state_dict(),
+        MODEL_PATH,
+    )
+
+    PREPROCESSING_PATH.write_text(
+        json.dumps(
+            {
+                "user": user_params,
+                "restaurant": restaurant_params,
+                "model_config": DEFAULT_MODEL_CONFIG,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    recall = evaluate_recall_at_five(
+        model,
+        users,
+        restaurants,
+        user_matrix,
+        restaurant_matrix,
+        train,
+        test,
+    )
+
+    export_top_five(
+        model,
+        users,
+        restaurants,
+        user_matrix,
+        restaurant_matrix,
+        interactions,
+        str(OUTPUT_PATH),
+        DEVICE,
+    )
+
+    print(
+        f"Recall@5 on later interactions: {recall:.3f}\n"
+        f"Saved model to: {MODEL_PATH}\n"
+        f"Saved preprocessing to: {PREPROCESSING_PATH}\n"
+        f"Saved recommendations to: {OUTPUT_PATH}"
+    )
+
+
+if __name__ == "__main__":
+    main()
