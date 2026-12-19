@@ -16,7 +16,7 @@ from content_based.two_tower_helper import (
     DEFAULT_MODEL_CONFIG,
     TwoTowerModel,
     export_top_five,
-    fit_preprocessor,
+    fit_standard_scaler,
     get_embeddings,
 )
 
@@ -177,12 +177,13 @@ def train_model(
                 (user_embedding * restaurant_embedding).sum(dim=1)
                 / scale
             )
-
+#find the lost based on the label and prediction of model
             loss = loss_function(
                 logits,
                 labels_i.to(DEVICE),
             ) + l2
 
+#backdrop evalute each effect of lost on the result and change the waigts
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
@@ -268,12 +269,12 @@ def main() -> None:
 
     train, test = chronological_split(interactions)
 
-    user_matrix, user_params = fit_preprocessor(
+    user_matrix, user_params = fit_standard_scaler(
         users,
         "user_id",
     )
 
-    restaurant_matrix, restaurant_params = fit_preprocessor(
+    restaurant_matrix, restaurant_params = fit_standard_scaler(
         restaurants,
         "restaurant_id",
     )

@@ -17,15 +17,15 @@ DEFAULT_MODEL_CONFIG = {
 }
 
 
-def fit_preprocessor(
-    frame: pd.DataFrame,
+def fit_standard_scaler(
+    data: pd.DataFrame,
     id_column: str,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Fit column-wise standardization and return the transformed feature matrix."""
 
     columns = [
         column
-        for column in frame.columns
+        for column in data.columns
         if column != id_column
     ]
 
@@ -34,7 +34,7 @@ def fit_preprocessor(
             f"{id_column} is the only column; no features are available."
         )
 
-    values = frame.loc[:, columns].to_numpy(dtype=np.float64)
+    values = data.loc[:, columns].to_numpy(dtype=np.float64)
 
     mean = values.mean(axis=0)
     std = values.std(axis=0)
@@ -48,7 +48,7 @@ def fit_preprocessor(
 
 
 def transform_features(
-    frame: pd.DataFrame,
+    data: pd.DataFrame,
     id_column: str,
     parameters: dict[str, Any],
 ) -> np.ndarray:
@@ -58,14 +58,14 @@ def transform_features(
 
     actual_columns = [
         column
-        for column in frame.columns
+        for column in data.columns
         if column != id_column
     ]
 
     missing = [
         column
         for column in columns
-        if column not in frame.columns
+        if column not in data.columns
     ]
 
     unexpected = [
@@ -89,7 +89,7 @@ def transform_features(
             f"Saved preprocessing parameters for {id_column} are invalid."
         )
 
-    values = frame.loc[:, columns].to_numpy(dtype=np.float64)
+    values = data.loc[:, columns].to_numpy(dtype=np.float64)
 
     return ((values - mean) / std).astype(np.float32)
 
