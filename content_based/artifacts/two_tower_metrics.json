@@ -1,0 +1,7 @@
+{
+  "precision_at_k": 0.0,
+  "recall_at_k": 0.0,
+  "ndcg_at_k": 0.0,
+  "evaluated_users": 1,
+  "k": 5
+}
