@@ -19,6 +19,12 @@ from content_based.two_tower_helper import (
     fit_standard_scaler,
     get_embeddings,
 )
+from content_based.evaluation import (
+    RankingMetrics,
+    chronological_split,
+    evaluate_rankings,
+    relevant_items_by_user,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +40,7 @@ ARTIFACT_DIR = CONTENT_DIR / "artifacts"
 MODEL_PATH = ARTIFACT_DIR / "two_tower_model.pt"
 PREPROCESSING_PATH = ARTIFACT_DIR / "two_tower_preprocessing.json"
 OUTPUT_PATH = CONTENT_DIR / "data" / "two_tower_top5.csv"
+METRICS_PATH = CONTENT_DIR / "artifacts" / "two_tower_metrics.json"
 
 SEED = 42
 EPOCHS = 80
@@ -64,23 +71,6 @@ def load_data() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     ].copy()
 
     return users, restaurants, interactions
-
-
-def chronological_split(
-    interactions: pd.DataFrame,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-
-    split_time = interactions["last_order_at"].quantile(0.80)
-
-    train = interactions[
-        interactions.last_order_at < split_time
-    ].copy()
-
-    test = interactions[
-        interactions.last_order_at >= split_time
-    ].copy()
-
-    return train, test
 
 
 def make_examples(
@@ -197,7 +187,7 @@ def train_model(
             )
 
 
-def evaluate_recall_at_five(
+def evaluate_model(
     model: TwoTowerModel,
     users: pd.DataFrame,
     restaurants: pd.DataFrame,
@@ -205,7 +195,7 @@ def evaluate_recall_at_five(
     restaurant_matrix: np.ndarray,
     train: pd.DataFrame,
     test: pd.DataFrame,
-) -> float:
+) -> RankingMetrics:
 
     user_embeddings, restaurant_embeddings = get_embeddings(
         model,
@@ -230,16 +220,10 @@ def evaluate_recall_at_five(
         .to_dict()
     )
 
-    relevant = (
-        test.groupby("user_id")
-        .restaurant_id.agg(set)
-        .to_dict()
-    )
+    relevant = relevant_items_by_user(train, test)
+    rankings: dict[str, list[str]] = {}
 
-    hits = 0
-    total = 0
-
-    for user_id, expected in relevant.items():
+    for user_id in relevant:
 
         scores = (
             user_embeddings[user_index[user_id]]
@@ -249,16 +233,10 @@ def evaluate_recall_at_five(
         for restaurant_id in seen.get(user_id, set()):
             scores[restaurant_index[restaurant_id]] = -np.inf
 
-        top_five = set(
-            restaurants.iloc[
-                np.argsort(scores)[-5:]
-            ].restaurant_id
-        )
+        top_indices = np.argsort(scores)[-5:][::-1]
+        rankings[user_id] = restaurants.iloc[top_indices].restaurant_id.tolist()
 
-        hits += len(top_five & expected)
-        total += len(expected)
-
-    return hits / total if total else 0.0
+    return evaluate_rankings(rankings, relevant, k=5)
 
 
 def main() -> None:
@@ -267,7 +245,7 @@ def main() -> None:
 
     users, restaurants, interactions = load_data()
 
-    train, test = chronological_split(interactions)
+    train, test = chronological_split(interactions, "last_order_at")
 
     user_matrix, user_params = fit_standard_scaler(
         users,
@@ -280,7 +258,7 @@ def main() -> None:
     )
 
     known_pairs = set(
-        interactions[
+        train[
             ["user_id", "restaurant_id"]
         ].itertuples(index=False, name=None)
     )
@@ -342,7 +320,7 @@ def main() -> None:
         encoding="utf-8",
     )
 
-    recall = evaluate_recall_at_five(
+    metrics = evaluate_model(
         model,
         users,
         restaurants,
@@ -363,11 +341,19 @@ def main() -> None:
         DEVICE,
     )
 
+    METRICS_PATH.write_text(
+        json.dumps(metrics.to_dict(), indent=2), encoding="utf-8"
+    )
+
     print(
-        f"Recall@5 on later interactions: {recall:.3f}\n"
+        f"Precision@5: {metrics.precision_at_k:.3f}\n"
+        f"Recall@5: {metrics.recall_at_k:.3f}\n"
+        f"NDCG@5: {metrics.ndcg_at_k:.3f}\n"
+        f"Evaluated users: {metrics.evaluated_users}\n"
         f"Saved model to: {MODEL_PATH}\n"
         f"Saved preprocessing to: {PREPROCESSING_PATH}\n"
-        f"Saved recommendations to: {OUTPUT_PATH}"
+        f"Saved recommendations to: {OUTPUT_PATH}\n"
+        f"Saved metrics to: {METRICS_PATH}"
     )
 
 
