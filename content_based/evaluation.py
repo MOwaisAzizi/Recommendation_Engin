@@ -59,7 +59,7 @@ def relevant_items_by_user(
 
         if new_items:
             result[user_id] = new_items
-        return result
+    return result
 
 def evaluate_rankings(
     rankings: Mapping[str, Iterable[str]],

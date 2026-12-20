@@ -1,7 +1,7 @@
 {
-  "precision_at_k": 0.0,
-  "recall_at_k": 0.0,
-  "ndcg_at_k": 0.0,
-  "evaluated_users": 1,
+  "precision_at_k": 0.16497695852534563,
+  "recall_at_k": 0.7158986175115207,
+  "ndcg_at_k": 0.6106013639807543,
+  "evaluated_users": 434,
   "k": 5
 }
