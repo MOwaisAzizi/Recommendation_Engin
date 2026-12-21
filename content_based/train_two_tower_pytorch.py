@@ -35,6 +35,7 @@ RESTAURANT_FEATURES_PATH = CONTENT_DIR / "data" / "restaunt_feature_data.csv"
 INTERACTIONS_PATH = (
     PROJECT_ROOT / "data" / "processed" / "user_restaurant_interactions.csv"
 )
+FEEDBACK_PATH = PROJECT_ROOT / "data" / "processed" / "user_restaurant_feedback.csv"
 
 ARTIFACT_DIR = CONTENT_DIR / "artifacts"
 MODEL_PATH = ARTIFACT_DIR / "two_tower_model.pt"
@@ -78,15 +79,23 @@ def make_examples(
     restaurant_ids: np.ndarray,
     known_pairs: set[tuple[str, str]],
     rng: np.random.Generator,
+    feedback: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
 
     rows = []
 
-    for user_id, restaurant_id in positives[
-        ["user_id", "restaurant_id"]
+    if feedback is None:
+        training_rows = positives[["user_id", "restaurant_id"]].assign(
+            label=1.0, sample_weight=1.0
+        )
+    else:
+        training_rows = feedback
+
+    for user_id, restaurant_id, label, weight in training_rows[
+        ["user_id", "restaurant_id", "label", "sample_weight"]
     ].itertuples(index=False):
 
-        rows.append((user_id, restaurant_id, 1.0))
+        rows.append((user_id, restaurant_id, float(label), float(weight)))
 
         candidates = [
             candidate
@@ -102,11 +111,11 @@ def make_examples(
             )
 
             for negative_id in negative_ids:
-                rows.append((user_id, negative_id, 0.0))
+                rows.append((user_id, negative_id, 0.0, 1.0))
 
     return pd.DataFrame(
         rows,
-        columns=["user_id", "restaurant_id", "label"],
+        columns=["user_id", "restaurant_id", "label", "sample_weight"],
     )
 
 
@@ -117,12 +126,16 @@ def train_model(
     example_users: np.ndarray,
     example_restaurants: np.ndarray,
     labels: np.ndarray,
+    sample_weights: np.ndarray | None = None,
 ) -> None:
 
     dataset = TensorDataset(
         torch.tensor(example_users),
         torch.tensor(example_restaurants),
         torch.tensor(labels),
+        torch.tensor(
+            sample_weights if sample_weights is not None else np.ones(len(labels)),
+        ),
     )
 
     loader = DataLoader(
@@ -136,7 +149,7 @@ def train_model(
         lr=LEARNING_RATE,
     )
 
-    loss_function = nn.BCEWithLogitsLoss()
+    loss_function = nn.BCEWithLogitsLoss(reduction="none")
 
     user_tensor = torch.tensor(users, device=DEVICE)
     restaurant_tensor = torch.tensor(restaurants, device=DEVICE)
@@ -147,7 +160,7 @@ def train_model(
         model.train()
         losses = []
 
-        for user_i, restaurant_i, labels_i in loader:
+        for user_i, restaurant_i, labels_i, weights_i in loader:
 
             user_embedding, restaurant_embedding = model(
                 user_tensor[user_i.to(DEVICE)],
@@ -168,10 +181,12 @@ def train_model(
                 / scale
             )
 #find the lost based on the label and prediction of model
-            loss = loss_function(
+            loss = (
+                loss_function(
                 logits,
                 labels_i.to(DEVICE),
-            ) + l2
+                ) * weights_i.to(DEVICE)
+            ).mean() + l2
 
 #backdrop evalute each effect of lost on the result and change the waigts
             optimizer.zero_grad()
@@ -247,6 +262,23 @@ def main() -> None:
 
     train, test = chronological_split(interactions, "last_order_at")
 
+    if not FEEDBACK_PATH.exists():
+        raise FileNotFoundError(
+            f"Build feedback first by running: python scripts/build_user_restaurant_feedback.py ({FEEDBACK_PATH})"
+        )
+    feedback = pd.read_csv(FEEDBACK_PATH)
+    feedback = feedback[
+        feedback.user_id.isin(users.user_id)
+        & feedback.restaurant_id.isin(restaurants.restaurant_id)
+    ].copy()
+    train_pairs = train[["user_id", "restaurant_id"]].drop_duplicates()
+    training_feedback = train_pairs.merge(
+        feedback,
+        on=["user_id", "restaurant_id"], how="left",
+    )
+    training_feedback["label"] = training_feedback["label"].fillna(1.0)
+    training_feedback["sample_weight"] = training_feedback["sample_weight"].fillna(1.0)
+
     user_matrix, user_params = fit_standard_scaler(
         users,
         "user_id",
@@ -258,16 +290,17 @@ def main() -> None:
     )
 
     known_pairs = set(
-        train[
+        training_feedback[
             ["user_id", "restaurant_id"]
         ].itertuples(index=False, name=None)
     )
 
     examples = make_examples(
-        train,
+        training_feedback,
         restaurants.restaurant_id.to_numpy(),
         known_pairs,
         np.random.default_rng(SEED),
+        training_feedback,
     )
 
     user_index = {
@@ -299,6 +332,7 @@ def main() -> None:
             for value in examples.restaurant_id
         ]),
         examples.label.to_numpy(dtype=np.float32),
+        examples.sample_weight.to_numpy(dtype=np.float32),
     )
 
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
